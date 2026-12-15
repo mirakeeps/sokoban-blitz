@@ -22,7 +22,10 @@ Algorithm (first principles):
     not steps. A state is (frozenset of box cells, canonical player cell),
     where the canonical player cell is the smallest cell of the region the
     player can walk to without moving a box. Player positions inside one
-    region are the same state.
+    region are the same state. Geometry is precomputed once per board as a
+    neighbor table, and regions (a pure function of the box set and the
+    player's component) are memoized, so each distinct region is
+    flood-filled at most once.
   * Push cost is uniform and the heuristic below never overestimates, so
     A* returns the exact minimum number of pushes; exhausting the frontier
     proves the board unsolvable (-1).
@@ -106,7 +109,7 @@ def hungarian(cost):
 
 class Board:
     __slots__ = ("rows", "cols", "walls", "goals", "boxes0", "player0",
-                 "live", "dist", "goal_list", "_hcache")
+                 "live", "dist", "goal_list", "_hcache", "_nbrs", "_rcache")
 
     def __init__(self, grid):
         self.rows = len(grid)
@@ -137,15 +140,29 @@ class Board:
         self.boxes0 = frozenset(boxes)
         self.player0 = player
         self._hcache = {}
+        self._rcache = {}
+        self._nbrs = self._neighbor_table()
         self.dist, self.live = self._goal_tables()
 
     # -- geometry helpers -------------------------------------------------
-    def _step(self, cell, dr, dc):
-        r, c = divmod(cell, self.cols)
-        nr, nc = r + dr, c + dc
-        if 0 <= nr < self.rows and 0 <= nc < self.cols:
-            return nr * self.cols + nc
-        return None
+    def _neighbor_table(self):
+        """_nbrs[cell] = the 4 neighbor cells in DIRS order (-1 when the
+        neighbor is off the board). Built once per board so the hot search
+        loops (region flood fill, push generation, pull BFS) never redo
+        divmod and bounds arithmetic for every step."""
+        rows, cols = self.rows, self.cols
+        table = []
+        for r in range(rows):
+            for c in range(cols):
+                ns = []
+                for dr, dc in DIRS:
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < rows and 0 <= nc < cols:
+                        ns.append(nr * cols + nc)
+                    else:
+                        ns.append(-1)
+                table.append(tuple(ns))
+        return tuple(table)
 
     def _goal_tables(self):
         """Per-goal exact push distances on the empty board + live set.
@@ -156,18 +173,22 @@ class Board:
         """
         dist = {}
         live = set(self.goals)
+        nbrs = self._nbrs
+        walls = self.walls
         for goal in self.goal_list:
             d = {goal: 0}
             queue = deque([goal])
             while queue:
                 y = queue.popleft()
                 dy = d[y]
-                for dr, dc in DIRS:
-                    x = self._step(y, -dr, -dc)
-                    if x is None or x in self.walls or x in d:
+                # DIRS pairs opposites at indices di and di ^ 1, so the
+                # cell a box was pulled from in direction di is nbrs[..][di^1].
+                for di in range(4):
+                    x = nbrs[y][di ^ 1]
+                    if x < 0 or x in walls or x in d:
                         continue
-                    stand = self._step(x, -dr, -dc)
-                    if stand is None or stand in self.walls:
+                    stand = nbrs[x][di ^ 1]
+                    if stand < 0 or stand in walls:
                         continue
                     d[x] = dy + 1
                     queue.append(x)
@@ -196,18 +217,33 @@ class Board:
 
     # -- state helpers ----------------------------------------------------
     def _region(self, boxes, start):
-        """All cells the player can walk to; boxes and walls block."""
+        """All cells the player can walk to; boxes and walls block.
+
+        Memoized: the region is a pure function of the box set and the
+        player's connected component. A successor's region is first
+        computed from the cell the pushed box vacated; the result is also
+        stored under the component's canonical cell (its minimum), which
+        is the key the search uses when it later pops that state, so each
+        distinct region is flood-filled at most once.
+        """
+        cache = self._rcache
+        key = (boxes, start)
+        region = cache.get(key)
+        if region is not None:
+            return region
         seen = {start}
         queue = deque([start])
         walls = self.walls
+        nbrs = self._nbrs
         while queue:
             cell = queue.popleft()
-            for dr, dc in DIRS:
-                nxt = self._step(cell, dr, dc)
-                if (nxt is not None and nxt not in seen
+            for nxt in nbrs[cell]:
+                if (nxt >= 0 and nxt not in seen
                         and nxt not in walls and nxt not in boxes):
                     seen.add(nxt)
                     queue.append(nxt)
+        cache[key] = seen
+        cache[(boxes, min(seen))] = seen
         return seen
 
     def _frozen(self, boxes):
@@ -258,13 +294,14 @@ class Board:
                 return g
             region = self._region(boxes, player)
             ng = g + 1
+            nbrs = self._nbrs
             for b in boxes:
-                for dr, dc in DIRS:
-                    stand = self._step(b, -dr, -dc)
-                    if stand is None or stand not in region:
+                for di in range(4):
+                    stand = nbrs[b][di ^ 1]
+                    if stand < 0 or stand not in region:
                         continue
-                    dest = self._step(b, dr, dc)
-                    if (dest is None or dest in walls or dest in boxes
+                    dest = nbrs[b][di]
+                    if (dest < 0 or dest in walls or dest in boxes
                             or dest not in live):
                         continue
                     new_boxes = frozenset((boxes - {b}) | {dest})
