@@ -23,9 +23,9 @@ Algorithm (first principles):
     where the canonical player cell is the smallest cell of the region the
     player can walk to without moving a box. Player positions inside one
     region are the same state. Geometry is precomputed once per board as a
-    neighbor table, and regions (a pure function of the box set and the
-    player's component) are memoized, so each distinct region is
-    flood-filled at most once.
+    neighbor table plus a wall-filtered floor-neighbor table, and regions
+    (a pure function of the box set and the player's component) are
+    memoized, so each distinct region is flood-filled at most once.
   * Push cost is uniform and the heuristic below never overestimates, so
     A* returns the exact minimum number of pushes; exhausting the frontier
     proves the board unsolvable (-1).
@@ -109,7 +109,8 @@ def hungarian(cost):
 
 class Board:
     __slots__ = ("rows", "cols", "walls", "goals", "boxes0", "player0",
-                 "live", "dist", "goal_list", "_hcache", "_nbrs", "_rcache")
+                 "live", "dist", "goal_list", "_hcache", "_nbrs", "_fnbrs",
+                 "_rcache")
 
     def __init__(self, grid):
         self.rows = len(grid)
@@ -142,6 +143,7 @@ class Board:
         self._hcache = {}
         self._rcache = {}
         self._nbrs = self._neighbor_table()
+        self._fnbrs = self._floor_table()
         self.dist, self.live = self._goal_tables()
 
     # -- geometry helpers -------------------------------------------------
@@ -163,6 +165,19 @@ class Board:
                         ns.append(-1)
                 table.append(tuple(ns))
         return tuple(table)
+
+    def _floor_table(self):
+        """_fnbrs[cell] = the neighbors of cell that are in bounds and not
+        a wall, derived from _nbrs once per board. Walls never change
+        during a solve, so the region flood fill (the search's hot loop)
+        can walk this table and test only box occupancy and visitedness
+        per neighbor, instead of re-testing bounds and walls every step.
+        """
+        walls = self.walls
+        return tuple(
+            tuple(n for n in ns if n >= 0 and n not in walls)
+            for ns in self._nbrs
+        )
 
     def _goal_tables(self):
         """Per-goal exact push distances on the empty board + live set.
@@ -231,17 +246,18 @@ class Board:
         region = cache.get(key)
         if region is not None:
             return region
+        # Depth-first fill over the floor-neighbor table: traversal order
+        # is irrelevant for a connected component, and a list stack plus
+        # the pre-filtered table make each step two set lookups and a pop.
         seen = {start}
-        queue = deque([start])
-        walls = self.walls
-        nbrs = self._nbrs
-        while queue:
-            cell = queue.popleft()
-            for nxt in nbrs[cell]:
-                if (nxt >= 0 and nxt not in seen
-                        and nxt not in walls and nxt not in boxes):
+        stack = [start]
+        fnbrs = self._fnbrs
+        while stack:
+            cell = stack.pop()
+            for nxt in fnbrs[cell]:
+                if nxt not in seen and nxt not in boxes:
                     seen.add(nxt)
-                    queue.append(nxt)
+                    stack.append(nxt)
         cache[key] = seen
         cache[(boxes, min(seen))] = seen
         return seen
